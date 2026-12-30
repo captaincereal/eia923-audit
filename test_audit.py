@@ -2,7 +2,7 @@ import unittest
 
 import pandas as pd
 
-from audit import audit, group, key, mine_id
+from audit import audit, group, key, mine_id, verify_sha256
 
 
 class AuditTest(unittest.TestCase):
@@ -30,6 +30,56 @@ class AuditTest(unittest.TestCase):
         right = group([(a, {"mine_id_msha": None}), (b, {"mine_id_msha": None})], counts, "PUDL")
         audit(left, right, counts)
         self.assertEqual((counts["ID missing in PUDL"], counts["EIA ambiguous"], counts["EIA unmatched"]), (1, 2, 1))
+
+
+    def test_missing_key_fields(self):
+        from collections import Counter
+        fields = [26, 1, "S", "BIT", "supplier", 100]
+        for i in range(len(fields)):
+            missing = fields.copy()
+            missing[i] = None
+            self.assertIsNone(key(*missing))
+        counts = Counter()
+        left = group([(None, (6, 123))], counts, "EIA")
+        right = group([], counts, "PUDL")
+        audit(left, right, counts)
+        self.assertEqual(counts["EIA unmatchable"], 1)
+
+    def test_duplicates_on_both_sides(self):
+        from collections import Counter
+        a = key(26, 1, "S", "BIT", "supplier", 100)
+        counts = Counter()
+        left = group([(a, (6, 123)), (a, (7, 456))], counts, "EIA")
+        right = group([(a, {"mine_id_msha": None})] * 2, counts, "PUDL")
+        audit(left, right, counts)
+        self.assertEqual((counts["ambiguous keys"], counts["EIA ambiguous"],
+                          counts["PUDL ambiguous"], counts["unique pairs"]), (1, 2, 2, 0))
+
+    def test_preserved_conflicting_and_zero_ids(self):
+        from collections import Counter
+        keys = [key(i, 1, "S", "BIT", "supplier", 100) for i in range(1, 5)]
+        counts = Counter()
+        left = group(zip(keys, [(6, 123), (7, 456), (8, "15-1953"), (9, None)]), counts, "EIA")
+        right = group(zip(keys, [{"mine_id_msha": x} for x in (123, 789, None, None)]), counts, "PUDL")
+        audit(left, right, counts)
+        self.assertEqual((counts["ID preserved"], counts["ID differs"], counts["ID missing in PUDL"],
+                          counts["source ID missing"], counts["source ID zero (included in other counts)"],
+                          counts["missing in PUDL with source zero (included above)"]), (1, 1, 1, 1, 1, 1))
+
+    def test_checksum_validation(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.parquet"
+            path.write_bytes(b"sample")
+            expected = sha256(b"sample").hexdigest()
+            verify_sha256(path, expected)
+            with self.assertRaises(ValueError):
+                verify_sha256(path, "not a hash")
+            path.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                verify_sha256(path, expected)
 
 
 if __name__ == "__main__":

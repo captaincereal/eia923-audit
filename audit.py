@@ -1,4 +1,5 @@
 """Read-only EIA-923 / PUDL v2026.12.0 audit. Run python audit.py."""
+from argparse import ArgumentParser
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -8,11 +9,24 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pandas as pd
-import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
 WORK = HERE / "work"
 GASTON = (26, 1, "S", "BIT", "blackhawk coal sales", Decimal("11611"))
+
+
+CORE_FILES = ("core_eia923__fuel_receipts_costs.parquet", "core_eia923__entity_coalmine.parquet")
+
+
+def verify_sha256(path, expected):
+    if not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise ValueError(f"Invalid expected SHA-256 for {path.name}")
+    digest = sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        raise ValueError(f"SHA-256 mismatch for {path.name}")
 
 
 def blank(value):
@@ -32,6 +46,7 @@ def mine_id(value):
     if blank(value):
         return None
     clean = str(value).strip().replace("O", "0")
+    # Preserve the original audit convention; zero is not a verified MSHA ID.
     if clean == "15-1953":
         return 0
     try:
@@ -56,6 +71,8 @@ def eia_rows():
 
 
 def pudl_rows(path):
+    import pyarrow.parquet as pq
+
     fields = ["plant_id_eia", "report_date", "contract_type_code", "energy_source_code",
               "supplier_name", "fuel_received_units", "fuel_group_code"]
     value = "mine_id_pudl" if path.name.startswith("core_") else "mine_id_msha"
@@ -91,6 +108,10 @@ def audit(left, right, counts):
         else:
             counts["unique pairs"] += 1
             source, published = mine_id(a[0][1]), mine_id(b[0]["mine_id_msha"])
+            if source == 0:
+                counts["source ID zero (included in other counts)"] += 1
+                if published is None:
+                    counts["missing in PUDL with source zero (included above)"] += 1
             if source is None:
                 counts["source ID missing"] += 1
             elif published is None:
@@ -106,6 +127,8 @@ def audit(left, right, counts):
 
 
 def trace(left, right):
+    import pyarrow.parquet as pq
+
     raw, = left[GASTON]
     published, = right[GASTON]
     core, = (row for receipt, row in pudl_rows(WORK / "core_eia923__fuel_receipts_costs.parquet")
@@ -121,9 +144,17 @@ def trace(left, right):
 
 
 def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--core-hashes", type=Path, required=True,
+                        help="JSON mapping of core filenames to independently verified SHA-256 hashes")
+    args = parser.parse_args()
+    expected = json.loads(args.core_hashes.read_text(encoding="utf-8"))
+    if not isinstance(expected, dict) or set(expected) != set(CORE_FILES):
+        raise ValueError("Expected exactly the two core filenames in the checksum manifest")
+    for name in CORE_FILES:
+        verify_sha256(WORK / name, expected[name])
     path = HERE / "out_eia923__fuel_receipts_costs.parquet"
-    if sha256(path.read_bytes()).hexdigest() != "722f2e21395a8181605a740cc41b9e5d8c47696d8c9224bcc297b6982a373ed1":
-        raise ValueError("Unexpected PUDL snapshot")
+    verify_sha256(path, "722f2e21395a8181605a740cc41b9e5d8c47696d8c9224bcc297b6982a373ed1")
     counts = Counter()
     left = group(eia_rows(), counts, "EIA")
     right = group(pudl_rows(path), counts, "PUDL")
